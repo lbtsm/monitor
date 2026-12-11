@@ -119,6 +119,9 @@ type stubQuerier struct {
 	balErr   error
 	tokenBal *big.Int
 	tokenErr error
+
+	calls               int
+	gotHolder, gotToken common.Address
 }
 
 func (s *stubQuerier) AccountBalance(context.Context, string) (int64, error) {
@@ -127,7 +130,9 @@ func (s *stubQuerier) AccountBalance(context.Context, string) (int64, error) {
 func (s *stubQuerier) EnergyResource(context.Context, string) (int64, int64, error) {
 	return 100, 0, nil
 }
-func (s *stubQuerier) TRC20Balance(context.Context, common.Address, common.Address) (*big.Int, error) {
+func (s *stubQuerier) TRC20Balance(_ context.Context, holder, token common.Address) (*big.Int, error) {
+	s.calls++
+	s.gotHolder, s.gotToken = holder, token
 	return s.tokenBal, s.tokenErr
 }
 
@@ -143,10 +148,43 @@ func newTestMonitor(q querier) (*Monitor, *[]string) {
 }
 
 func TestCheckTokenBelowWaterLineAlarms(t *testing.T) {
-	m, alarms := newTestMonitor(&stubQuerier{tokenBal: big.NewInt(44367521247)})
-	m.checkToken(common.HexToAddress("0x86fc60663dD6D64C5b5F2Cab80c118945B878018"),
-		[]config.EthToken{{Name: "USDT", Addr: "0xA614F803B6FD780986A42C78EC9C7F77E6DED13C", WaterLine: 50000, Wei: 6}})
-	if len(*alarms) != 1 || !strings.Contains((*alarms)[0], "token=USDT") || !strings.Contains((*alarms)[0], "overage=44367.5212") {
+	const holderHex, holderBase58 = "0x86fc60663dD6D64C5b5F2Cab80c118945B878018", "TNGwtCGXTU3kDuf4sCqFkFv2rB3Qai6g5b"
+	cases := []struct{ name, holder, token string }{
+		{"hex config", holderHex, usdtHex},
+		{"base58 config", holderBase58, usdtBase58},
+		{"mixed config", holderBase58, usdtHex},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &stubQuerier{tokenBal: big.NewInt(44367521247)}
+			m, alarms := newTestMonitor(stub)
+			m.checkToken(tc.holder, []config.EthToken{{Name: "USDT", Addr: tc.token, WaterLine: 50000, Wei: 6}})
+			if stub.gotHolder != common.HexToAddress(holderHex) || stub.gotToken != common.HexToAddress(usdtHex) {
+				t.Fatalf("queried holder=%s token=%s", stub.gotHolder.Hex(), stub.gotToken.Hex())
+			}
+			if len(*alarms) != 1 {
+				t.Fatalf("alarms = %v", *alarms)
+			}
+			msg := (*alarms)[0]
+			for _, want := range []string{"token=USDT", "addr=" + holderBase58 + " ", "overage=44367.5212"} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("alarm %q missing %q", msg, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckTokenInvalidAddressAlarmsViaFailureCounter(t *testing.T) {
+	stub := &stubQuerier{tokenBal: big.NewInt(1)}
+	m, alarms := newTestMonitor(stub)
+	for i := 0; i < queryFailAlarmRounds; i++ {
+		m.checkToken("Tnot-valid", []config.EthToken{{Name: "USDT", Addr: usdtHex, WaterLine: 50000, Wei: 6}})
+	}
+	if stub.calls != 0 {
+		t.Fatalf("should not query with an invalid holder, got %d calls", stub.calls)
+	}
+	if len(*alarms) != 1 || !strings.Contains((*alarms)[0], "invalid tron address") {
 		t.Fatalf("alarms = %v", *alarms)
 	}
 }
@@ -155,7 +193,7 @@ func TestQueryFailureAlarmsAfterConsecutiveRounds(t *testing.T) {
 	stub := &stubQuerier{tokenErr: errors.New("429 Too Many Requests")}
 	m, alarms := newTestMonitor(stub)
 	tokens := []config.EthToken{{Name: "USDT", Addr: "0xA614F803B6FD780986A42C78EC9C7F77E6DED13C", WaterLine: 50000, Wei: 6}}
-	holder := common.HexToAddress("0x86fc60663dD6D64C5b5F2Cab80c118945B878018")
+	holder := "0x86fc60663dD6D64C5b5F2Cab80c118945B878018"
 
 	for i := 1; i < queryFailAlarmRounds; i++ {
 		m.checkToken(holder, tokens)

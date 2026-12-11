@@ -6,7 +6,6 @@ import (
 	"math/big"
 	"strings"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/mapprotocol/monitor/internal/chain"
 	"github.com/mapprotocol/monitor/internal/config"
 	"github.com/mapprotocol/monitor/pkg/util"
@@ -96,7 +95,7 @@ func (m *Monitor) sync() error {
 
 			m.checkEnergy(snap.Energies)
 			for _, ct := range snap.ContractToken {
-				m.checkToken(common.HexToAddress(ct.Address), ct.Tokens)
+				m.checkToken(ct.Address, ct.Tokens)
 			}
 
 			if !chain.SleepWithStop(m.Stop, config.BalanceRetryInterval) {
@@ -147,15 +146,36 @@ func (m *Monitor) checkEnergy(energies []config.Energy) {
 	}
 }
 
-func (m *Monitor) checkToken(contract common.Address, tokens []config.EthToken) {
+// checkToken checks TRC20 balances held by holderAddr. Both holderAddr and the
+// token addresses may be configured as tron base58 (T...) or 0x hex; alarms
+// always show the tron base58 form.
+func (m *Monitor) checkToken(holderAddr string, tokens []config.EthToken) {
+	holder, holderErr := parseTronAddress(holderAddr)
+	display := holderAddr
+	if holderErr == nil {
+		display = tronBase58(holder)
+	}
 	for _, tk := range tokens {
+		key := "token:" + holderAddr + ":" + tk.Addr
+		desc := fmt.Sprintf("check=token token=%s addr=%s", tk.Name, display)
+		if holderErr != nil {
+			m.Log.Error("CheckToken invalid holder address", "addr", holderAddr, "err", holderErr)
+			m.queryFailed(key, desc, holderErr)
+			continue
+		}
+		token, err := parseTronAddress(tk.Addr)
+		if err != nil {
+			m.Log.Error("CheckToken invalid token address", "token", tk.Name, "err", err)
+			m.queryFailed(key, desc, err)
+			continue
+		}
+
 		ctx, cancel := context.WithTimeout(context.Background(), httpQueryTimeout)
-		ret, err := m.q.TRC20Balance(ctx, contract, common.HexToAddress(tk.Addr))
+		ret, err := m.q.TRC20Balance(ctx, holder, token)
 		cancel()
-		key := "token:" + contract.Hex() + ":" + tk.Addr
 		if err != nil {
 			m.Log.Error("CheckToken TRC20ContractBalance failed", "err", err, "token", tk.Name)
-			m.queryFailed(key, fmt.Sprintf("check=token token=%s addr=%s", tk.Name, contract), err)
+			m.queryFailed(key, desc, err)
 			continue
 		}
 		m.querySucceeded(key)
@@ -166,10 +186,10 @@ func (m *Monitor) checkToken(contract common.Address, tokens []config.EthToken) 
 		}
 
 		overage, _ := new(big.Float).Quo(new(big.Float).SetInt(ret), util.ToWeiFloat(int64(1), int(wei))).Float64()
-		m.Log.Info("Get Token result", "token", tk.Name, "overage", overage, "addr", tk.Addr)
+		m.Log.Info("Get Token result", "token", tk.Name, "overage", overage, "holder", display, "addr", tronBase58(token))
 		if overage < tk.WaterLine {
 			alarmFn(context.Background(),
-				fmt.Sprintf("Token Less than %0.4f waterLine ,chains=%s token=%s addr=%s overage=%0.4f", tk.WaterLine, m.Cfg.Name, tk.Name, contract, overage))
+				fmt.Sprintf("Token Less than %0.4f waterLine ,chains=%s token=%s addr=%s overage=%0.4f", tk.WaterLine, m.Cfg.Name, tk.Name, display, overage))
 		}
 	}
 }
